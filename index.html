@@ -895,37 +895,51 @@
 
     let SCRIPT_URL = localStorage.getItem("chromag_script_url") || PRIMARY_URL;
     let currentAdminPassword = "";
+    let sessionToken = localStorage.getItem("chromag_token") || "";
 
     let staffRoster = [
-      { name: "Claire Buchar", pin: "1234" },
-      { name: "Dave Thoss", pin: "1234" },
-      { name: "Emilie de Crombrugghe", pin: "1234" },
-      { name: "Emily Slaco", pin: "1234" },
-      { name: "Ian Ritz", pin: "1234" },
-      { name: "James Hawkins", pin: "1234" },
-      { name: "JM Josse", pin: "1234" },
-      { name: "Joe Swann", pin: "1234" },
-      { name: "Julian Hine", pin: "1234" },
-      { name: "Kraig Kinsman", pin: "1234" },
-      { name: "Lachie O’Connor", pin: "1234" },
-      { name: "Monique Joyce", pin: "1234" },
-      { name: "Pete Fowler", pin: "1234" },
-      { name: "Rebecca Ritz", pin: "1234" },
-      { name: "Sara Hrubesova", pin: "1234" },
-      { name: "Steven Janney", pin: "1234" },
-      { name: "Tim Wilson", pin: "1234" },
-      { name: "William Westwood", pin: "1234" }
+      { name: "Claire Buchar" },
+      { name: "Dave Thoss" },
+      { name: "Emilie de Crombrugghe" },
+      { name: "Emily Slaco" },
+      { name: "James Hawkins" },
+      { name: "JM Josse" },
+      { name: "Joe Swann" },
+      { name: "Julian Hine" },
+      { name: "Kraig Kinsman" },
+      { name: "Lachie O’Connor" },
+      { name: "Monique Joyce" },
+      { name: "Pete Fowler" },
+      { name: "Sara Hrubesova" },
+      { name: "Steven Janney" },
+      { name: "Tim Wilson" },
+      { name: "William Westwood" }
     ];
 
     const cachedRoster = localStorage.getItem("chromag_roster");
     if (cachedRoster) {
-      try { staffRoster = JSON.parse(cachedRoster); } catch(e){}
+      try {
+        const parsed = JSON.parse(cachedRoster);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          staffRoster = parsed
+            .filter(m => m && m.name && m.name !== "Ian Ritz" && m.name !== "Rebecca Ritz")
+            .map(m => ({ name: m.name }));
+          localStorage.setItem("chromag_roster", JSON.stringify(staffRoster));
+        }
+      } catch(e){}
     }
 
     const ANCHOR_DATE = new Date(2026, 10, 2); // Nov 2, 2026
     let periodOffset = 0;
 
     let currentUser = localStorage.getItem("chromag_user") || "";
+    if (currentUser === "Ian Ritz" || currentUser === "Rebecca Ritz") {
+      currentUser = "";
+      localStorage.removeItem("chromag_user");
+      localStorage.removeItem("chromag_token");
+      sessionToken = "";
+    }
+
     let selectedUserForPin = null;
     let syncTimer = null;
     const pendingSyncPayloads = new Map();
@@ -955,6 +969,9 @@
 
       if (!currentUser) {
         openPicker();
+      } else if (!sessionToken) {
+        updateActiveUser(currentUser);
+        requestUserPin({ name: currentUser });
       } else {
         updateActiveUser(currentUser);
         loadUserDataFromSheet();
@@ -969,6 +986,15 @@
       const today = new Date();
       const diffDays = Math.floor((today - ANCHOR_DATE) / (1000 * 60 * 60 * 24));
       periodOffset = Math.floor(diffDays / 14);
+    }
+
+    function handleSessionExpired() {
+      sessionToken = "";
+      localStorage.removeItem("chromag_token");
+      setSyncStatus("PIN required to sync", "error");
+      if (currentUser && document.getElementById("pinModal").classList.contains("hidden")) {
+        requestUserPin({ name: currentUser }, "Session expired. Re-enter PIN to sync.");
+      }
     }
 
     // -------------------------------------------------------------
@@ -993,7 +1019,7 @@
     }
 
     // -------------------------------------------------------------
-    // ROSTER & PIN FETCH FROM SHEET
+    // ROSTER FETCH FROM SHEET (Names only)
     // -------------------------------------------------------------
     async function fetchStaffRosterFromSheet() {
       if (!SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR")) return;
@@ -1001,8 +1027,13 @@
         const res = await fetch(`${SCRIPT_URL}?action=getStaff&_t=${Date.now()}`);
         const data = await res.json();
         if (data.status === "success" && data.staff && data.staff.length > 0) {
-          staffRoster = data.staff.sort((a,b) => a.name.localeCompare(b.name));
+          staffRoster = data.staff
+            .map(m => ({ name: m.name }))
+            .sort((a,b) => a.name.localeCompare(b.name));
           localStorage.setItem("chromag_roster", JSON.stringify(staffRoster));
+          if (!document.getElementById("pickerModal").classList.contains("hidden")) {
+            renderStaffOptions(staffRoster);
+          }
         }
       } catch (err) {
         console.warn("Could not fetch remote roster, using cached/default list.", err);
@@ -1034,12 +1065,12 @@
       renderStaffOptions(staffRoster.filter(m => m.name.toLowerCase().includes(q)));
     }
 
-    function requestUserPin(member) {
+    function requestUserPin(member, customMessage = "") {
       selectedUserForPin = member;
       document.getElementById("pickerModal").classList.add("hidden");
       document.getElementById("pinModalTitle").textContent = member.name;
       document.getElementById("userPinInput").value = "";
-      document.getElementById("pinErrorMsg").textContent = "";
+      document.getElementById("pinErrorMsg").textContent = customMessage;
       document.getElementById("pinModal").classList.remove("hidden");
       setTimeout(() => document.getElementById("userPinInput").focus(), 150);
     }
@@ -1085,22 +1116,26 @@
         });
         const result = await res.json();
 
-        if (result.status !== "success") {
-          errorMessage.textContent = result.message === "Incorrect name or PIN"
-            ? "Incorrect PIN. Try again."
-            : "Could not verify PIN with Google Sheets.";
+        if (result.status !== "success" || !result.token) {
+          errorMessage.textContent = result.message || "Incorrect PIN. Try again.";
           document.getElementById("userPinInput").value = "";
           return;
         }
 
         currentUser = selectedMember.name;
+        sessionToken = result.token;
         localStorage.setItem("chromag_user", currentUser);
+        localStorage.setItem("chromag_token", sessionToken);
         updateActiveUser(currentUser);
         document.getElementById("pinModal").classList.add("hidden");
         selectedUserForPin = null;
 
         renderPeriod();
-        loadUserDataFromSheet();
+        if (pendingSyncPayloads.size > 0) {
+          flushPendingSync();
+        } else {
+          loadUserDataFromSheet();
+        }
       } catch (err) {
         errorMessage.textContent = "Could not verify PIN with Google Sheets. Check your connection and try again.";
         document.getElementById("userPinInput").value = "";
@@ -1136,6 +1171,8 @@
     // -------------------------------------------------------------
     // ADMIN SETTINGS (SERVER-SIDE VERIFIED)
     // -------------------------------------------------------------
+    let workingRoster = [];
+
     async function openSettingsPrompt() {
       document.getElementById("pickerModal").classList.add("hidden");
       document.getElementById("pinModal").classList.add("hidden");
@@ -1181,12 +1218,13 @@
 
         if (result.status === "success") {
           currentAdminPassword = pwd;
+          workingRoster = (result.staff || []).sort((a,b) => a.name.localeCompare(b.name));
           setSyncStatus("Connected", "normal");
           document.getElementById("adminPasswordModal").classList.add("hidden");
           openSettingsModal();
         } else {
           setSyncStatus("Connected", "normal");
-          errorMessage.textContent = "Incorrect password. Try again.";
+          errorMessage.textContent = result.message || "Incorrect password. Try again.";
           passwordInput.value = "";
           passwordInput.focus();
         }
@@ -1206,10 +1244,7 @@
       if (e.key === "Enter") verifyAdminPassword();
     });
 
-    let workingRoster = [];
-
     function openSettingsModal() {
-      workingRoster = JSON.parse(JSON.stringify(staffRoster));
       document.getElementById("settingsScriptUrl").value = SCRIPT_URL;
       renderSettingsStaffList();
       document.getElementById("settingsModal").classList.remove("hidden");
@@ -1218,6 +1253,7 @@
     function closeSettingsModal() {
       document.getElementById("settingsModal").classList.add("hidden");
       currentAdminPassword = "";
+      workingRoster = [];
       if (!currentUser) openPicker();
     }
 
@@ -1257,6 +1293,10 @@
 
       if (!name) {
         alert("Please enter a name.");
+        return;
+      }
+      if (!/^\d{4}$/.test(pin)) {
+        alert("PIN must be 4 digits.");
         return;
       }
       if (workingRoster.some(m => m.name.toLowerCase() === name.toLowerCase())) {
@@ -1300,7 +1340,7 @@
 
         const resp = await res.json();
         if (resp.status === "success") {
-          staffRoster = JSON.parse(JSON.stringify(workingRoster));
+          staffRoster = workingRoster.map(m => ({ name: m.name }));
           localStorage.setItem("chromag_roster", JSON.stringify(staffRoster));
           alert("Settings and staff roster saved to Google Sheets!");
           closeSettingsModal();
@@ -1308,10 +1348,7 @@
           alert("Error saving: " + (resp.message || "Unknown error"));
         }
       } catch (err) {
-        staffRoster = JSON.parse(JSON.stringify(workingRoster));
-        localStorage.setItem("chromag_roster", JSON.stringify(staffRoster));
-        alert("Saved locally (could not reach sheet immediately).");
-        closeSettingsModal();
+        alert("Could not reach sheet to save settings. Check your connection.");
       } finally {
         saveBtn.disabled = false;
         saveBtn.classList.remove("is-loading");
@@ -1325,12 +1362,21 @@
     // -------------------------------------------------------------
     async function loadUserDataFromSheet() {
       if (!currentUser || !SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR")) return;
+      if (!sessionToken) {
+        handleSessionExpired();
+        return;
+      }
 
       setSyncStatus("Loading your saved hours...", "saving");
 
       try {
-        const res = await fetch(`${SCRIPT_URL}?staffName=${encodeURIComponent(currentUser)}&_t=${Date.now()}`);
+        const res = await fetch(`${SCRIPT_URL}?staffName=${encodeURIComponent(currentUser)}&token=${encodeURIComponent(sessionToken)}&_t=${Date.now()}`);
         const data = await res.json();
+
+        if (data.status === "unauthorized") {
+          handleSessionExpired();
+          return;
+        }
 
         if (data.status === "success") {
           const userPrefix = `entry_${currentUser}_`;
@@ -1939,6 +1985,11 @@
 
     async function flushPendingSync() {
       if (syncInProgress || pendingSyncPayloads.size === 0) return;
+      if (!sessionToken) {
+        handleSessionExpired();
+        return;
+      }
+
       syncInProgress = true;
       let failed = false;
 
@@ -1947,18 +1998,30 @@
           const [syncKey, payload] = pendingSyncPayloads.entries().next().value;
           pendingSyncPayloads.delete(syncKey);
           try {
-            await fetch(SCRIPT_URL, {
+            const res = await fetch(SCRIPT_URL, {
               method: "POST",
-              mode: "no-cors",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(payload)
+              headers: { "Content-Type": "text/plain;charset=utf-8" },
+              body: JSON.stringify({ ...payload, token: sessionToken })
             });
+            const resp = await res.json();
+            if (resp.status === "unauthorized") {
+              pendingSyncPayloads.set(syncKey, payload);
+              handleSessionExpired();
+              failed = true;
+              break;
+            }
+            if (resp.status !== "success" && resp.status !== "not_found") {
+              pendingSyncPayloads.set(syncKey, payload);
+              throw new Error(resp.message || "Sync rejected");
+            }
           } catch (error) {
             pendingSyncPayloads.set(syncKey, payload);
             throw error;
           }
         }
-        setSyncStatus(`Synced to ${currentUser}'s tab ✓`, "normal");
+        if (!failed) {
+          setSyncStatus(`Synced to ${currentUser}'s tab ✓`, "normal");
+        }
       } catch (error) {
         failed = true;
         setSyncStatus("Sync failed. Check connection.", "error");

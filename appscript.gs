@@ -1,21 +1,55 @@
 const DEFAULT_STAFF = [
   "Claire Buchar", "Dave Thoss", "Emilie de Crombrugghe", "Emily Slaco",
-  "Ian Ritz", "James Hawkins", "JM Josse", "Joe Swann",
+  "James Hawkins", "JM Josse", "Joe Swann",
   "Julian Hine", "Kraig Kinsman", "Lachie O’Connor", "Monique Joyce",
-  "Pete Fowler", "Rebecca Ritz", "Sara Hrubesova", "Steven Janney", "Tim Wilson",
+  "Pete Fowler", "Sara Hrubesova", "Steven Janney", "Tim Wilson",
   "William Westwood"
 ];
 
+const SESSION_TTL_SECONDS = 4 * 60 * 60; // 4 hours
+const MAX_AUTH_ATTEMPTS = 5;
+const LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+
 function getStoredAdminPassword() {
-  return PropertiesService.getScriptProperties().getProperty("ADMIN_PASSWORD") || "Upupawayjoey!";
+  const pwd = PropertiesService.getScriptProperties().getProperty("ADMIN_PASSWORD");
+  if (!pwd) {
+    throw new Error("ADMIN_PASSWORD is not configured in Script Properties.");
+  }
+  return pwd;
+}
+
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function checkRateLimit(cache, key) {
+  const attempts = Number(cache.get("fail_" + key) || 0);
+  return attempts >= MAX_AUTH_ATTEMPTS;
+}
+
+function recordFailedAttempt(cache, key) {
+  const attempts = Number(cache.get("fail_" + key) || 0) + 1;
+  cache.put("fail_" + key, String(attempts), LOCKOUT_SECONDS);
+}
+
+function clearFailedAttempts(cache, key) {
+  cache.remove("fail_" + key);
+}
+
+function getAuthenticatedUser(cache, token) {
+  const cleanToken = String(token || "").trim();
+  if (!cleanToken) return "";
+  return String(cache.get("sess_" + cleanToken) || "").trim();
 }
 
 function doGet(e) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const action = e.parameter.action;
+    const cache = CacheService.getScriptCache();
+    const action = (e.parameter.action || "").trim();
 
-    // 1. Fetch Staff Roster and PINs
+    // 1. Fetch Staff Roster (Names ONLY - never expose PINs publicly)
     if (action === "getStaff") {
       let staffSheet = ss.getSheetByName("Staff");
       if (!staffSheet) {
@@ -37,34 +71,39 @@ function doGet(e) {
       const lastRow = staffSheet.getLastRow();
       const staffList = [];
       if (lastRow > 1) {
-        const raw = staffSheet.getRange(2, 1, lastRow - 1, 2).getValues();
+        const raw = staffSheet.getRange(2, 1, lastRow - 1, 1).getValues();
         for (let i = 0; i < raw.length; i++) {
           const name = String(raw[i][0]).trim();
-          let pin = String(raw[i][1]).replace(/^'/, "").trim();
           if (name) {
-            staffList.push({ name: name, pin: pin || "1234" });
+            staffList.push({ name: name });
           }
         }
       }
 
-      return ContentService.createTextOutput(JSON.stringify({ status: "success", staff: staffList }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse({ status: "success", staff: staffList });
     }
 
-    // 2. Fetch User Timesheet Data
+    // 2. Fetch User Timesheet Data (Requires valid session token for that user)
     const staffName = (e.parameter.staffName || "").trim();
-    const sheet = ss.getSheetByName(staffName);
+    const token = (e.parameter.token || "").trim();
+    const authedUser = getAuthenticatedUser(cache, token);
 
+    if (!staffName || !authedUser || authedUser !== staffName) {
+      return jsonResponse({
+        status: "unauthorized",
+        message: "Session expired or invalid. Please enter your PIN."
+      });
+    }
+
+    const sheet = ss.getSheetByName(staffName);
     if (!sheet) {
-      return ContentService.createTextOutput(JSON.stringify({ status: "not_found", entries: [] }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse({ status: "not_found", entries: [] });
     }
 
     ensureEntryIds(sheet);
     const lastRow = sheet.getLastRow();
     if (lastRow <= 1) {
-      return ContentService.createTextOutput(JSON.stringify({ status: "success", entries: [] }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse({ status: "success", entries: [] });
     }
 
     const data = sheet.getRange(2, 2, lastRow - 1, 6).getValues();
@@ -105,12 +144,10 @@ function doGet(e) {
       }
     }
 
-    return ContentService.createTextOutput(JSON.stringify({ status: "success", entries: entries }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResponse({ status: "success", entries: entries });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({ status: "error", message: error.toString() }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResponse({ status: "error", message: error.toString() });
   }
 }
 
@@ -120,23 +157,31 @@ function doPost(e) {
 
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const cache = CacheService.getScriptCache();
     const data = JSON.parse(e.postData.contents);
     const validAdminPassword = getStoredAdminPassword();
 
-    // Verify employee PINs against the current Staff sheet, never a browser copy.
+    // 1. Verify Employee PIN & Issue Session Token
     if (data.action === "verifyStaffPin") {
       const staffName = String(data.staffName || "").trim();
       const pin = String(data.pin || "").trim();
-      const staffSheet = ss.getSheetByName("Staff");
+      const rateKey = "pin_" + staffName.toLowerCase();
 
+      if (checkRateLimit(cache, rateKey)) {
+        return jsonResponse({
+          status: "error",
+          message: "Too many failed attempts. Try again in 15 minutes."
+        });
+      }
+
+      const staffSheet = ss.getSheetByName("Staff");
       if (!staffName || !/^\d{4}$/.test(pin)) {
-        return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Incorrect name or PIN" }))
-          .setMimeType(ContentService.MimeType.JSON);
+        recordFailedAttempt(cache, rateKey);
+        return jsonResponse({ status: "error", message: "Incorrect name or PIN" });
       }
 
       if (!staffSheet) {
-        return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Staff roster is unavailable" }))
-          .setMimeType(ContentService.MimeType.JSON);
+        return jsonResponse({ status: "error", message: "Staff roster is unavailable" });
       }
 
       const lastRow = staffSheet.getLastRow();
@@ -147,30 +192,50 @@ function doPost(e) {
         : "";
 
       if (storedPin && storedPin === pin) {
-        return ContentService.createTextOutput(JSON.stringify({ status: "success" }))
-          .setMimeType(ContentService.MimeType.JSON);
+        clearFailedAttempts(cache, rateKey);
+        const token = Utilities.getUuid();
+        cache.put("sess_" + token, staffName, SESSION_TTL_SECONDS);
+        return jsonResponse({ status: "success", token: token });
       }
 
-      return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Incorrect name or PIN" }))
-        .setMimeType(ContentService.MimeType.JSON);
+      recordFailedAttempt(cache, rateKey);
+      return jsonResponse({ status: "error", message: "Incorrect name or PIN" });
     }
 
-    // 1. Verify Admin Password Endpoint
+    // 2. Verify Admin Password & Return Full Staff + PINs for Admin Modal
     if (data.action === "verifyAdminPassword") {
-      if (String(data.password || "").trim() === validAdminPassword) {
-        return ContentService.createTextOutput(JSON.stringify({ status: "success" }))
-          .setMimeType(ContentService.MimeType.JSON);
-      } else {
-        return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Incorrect password" }))
-          .setMimeType(ContentService.MimeType.JSON);
+      const adminRateKey = "admin_login";
+      if (checkRateLimit(cache, adminRateKey)) {
+        return jsonResponse({
+          status: "error",
+          message: "Too many failed admin attempts. Try again in 15 minutes."
+        });
       }
+
+      if (String(data.password || "").trim() !== validAdminPassword) {
+        recordFailedAttempt(cache, adminRateKey);
+        return jsonResponse({ status: "error", message: "Incorrect password" });
+      }
+
+      clearFailedAttempts(cache, adminRateKey);
+      const staffSheet = ss.getSheetByName("Staff");
+      const fullRoster = [];
+      if (staffSheet && staffSheet.getLastRow() > 1) {
+        const raw = staffSheet.getRange(2, 1, staffSheet.getLastRow() - 1, 2).getValues();
+        raw.forEach(row => {
+          const name = String(row[0] || "").trim();
+          const pin = String(row[1] || "").replace(/^'/, "").trim();
+          if (name) fullRoster.push({ name: name, pin: pin || "1234" });
+        });
+      }
+
+      return jsonResponse({ status: "success", staff: fullRoster });
     }
 
-    // 2. Admin Action: Save Updated Staff Roster and PINs
+    // 3. Admin Action: Save Updated Staff Roster and PINs
     if (data.action === "saveStaff") {
       if (String(data.adminPassword || "").trim() !== validAdminPassword) {
-        return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Unauthorized: Invalid password" }))
-          .setMimeType(ContentService.MimeType.JSON);
+        return jsonResponse({ status: "error", message: "Unauthorized: Invalid password" });
       }
 
       let staffSheet = ss.getSheetByName("Staff");
@@ -191,7 +256,6 @@ function doPost(e) {
         const rows = list.map(item => [item.name.trim(), "'" + String(item.pin || "1234").trim()]);
         staffSheet.getRange(2, 1, rows.length, 2).setValues(rows);
 
-        // Ensure both tab and summary row exist for every employee
         list.forEach(item => {
           const cleanName = item.name.trim();
           ensureStaffTab(ss, cleanName);
@@ -202,32 +266,37 @@ function doPost(e) {
       ensureAllPayrollSheet(ss);
       refreshAllPayroll(ss);
       SpreadsheetApp.flush();
-      return ContentService.createTextOutput(JSON.stringify({ status: "success" }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse({ status: "success" });
     }
 
-    // 3. Shift Logging
+    // 4. Shift Logging & Deletion (Requires valid session token for that user)
     const staffName = String(data.staffName || "").trim();
+    const authedUser = getAuthenticatedUser(cache, data.token);
+
+    if (!staffName || !authedUser || authedUser !== staffName) {
+      return jsonResponse({
+        status: "unauthorized",
+        message: "Session expired or invalid. Please re-enter your PIN."
+      });
+    }
+
     const targetDate = String(data.dateStr || "").trim();
     const entryId = data.entryId === undefined || data.entryId === null || data.entryId === ""
       ? "1"
       : String(data.entryId).trim();
 
-    if (!staffName || !targetDate || !/^[1-9]\d*$/.test(entryId) || !Number.isSafeInteger(Number(entryId))) {
-      return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "Invalid staff name, date, or entry ID" }))
-        .setMimeType(ContentService.MimeType.JSON);
+    if (!targetDate || !/^[1-9]\d*$/.test(entryId) || !Number.isSafeInteger(Number(entryId))) {
+      return jsonResponse({ status: "error", message: "Invalid staff name, date, or entry ID" });
     }
 
     if (data.action === "deleteEntry") {
       if (entryId === "1") {
-        return ContentService.createTextOutput(JSON.stringify({ status: "error", message: "The main entry cannot be removed" }))
-          .setMimeType(ContentService.MimeType.JSON);
+        return jsonResponse({ status: "error", message: "The main entry cannot be removed" });
       }
 
       const sheet = ss.getSheetByName(staffName);
       if (!sheet) {
-        return ContentService.createTextOutput(JSON.stringify({ status: "not_found" }))
-          .setMimeType(ContentService.MimeType.JSON);
+        return jsonResponse({ status: "not_found" });
       }
       ensureEntryIds(sheet);
 
@@ -245,14 +314,12 @@ function doPost(e) {
             sheet.deleteRow(i + 2);
             refreshAllPayroll(ss);
             SpreadsheetApp.flush();
-            return ContentService.createTextOutput(JSON.stringify({ status: "success", deleted: true }))
-              .setMimeType(ContentService.MimeType.JSON);
+            return jsonResponse({ status: "success", deleted: true });
           }
         }
       }
 
-      return ContentService.createTextOutput(JSON.stringify({ status: "not_found" }))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse({ status: "not_found" });
     }
 
     let sheet = ensureStaffTab(ss, staffName);
@@ -301,12 +368,10 @@ function doPost(e) {
 
     refreshAllPayroll(ss);
     SpreadsheetApp.flush();
-    return ContentService.createTextOutput(JSON.stringify({ status: "success", row: rowIndex }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResponse({ status: "success", row: rowIndex });
 
   } catch (error) {
-    return ContentService.createTextOutput(JSON.stringify({ status: "error", message: error.toString() }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResponse({ status: "error", message: error.toString() });
   } finally {
     lock.releaseLock();
   }
