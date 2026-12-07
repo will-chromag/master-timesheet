@@ -62,6 +62,8 @@ function doGet(e) {
         staffSheet.getRange(2, 1, rows.length, 2).setValues(rows);
       }
 
+      ensureAllPayrollRefreshControl(ss);
+
       const lastRow = staffSheet.getLastRow();
       const staffList = [];
       if (lastRow > 1) {
@@ -485,9 +487,22 @@ function onEdit(e) {
   if (!e || !e.range) return;
   const sheet = e.range.getSheet();
   if (sheet.getName() !== "All Payroll") return;
+  if (e.range.getRow() === 1 && e.range.getColumn() === 3) {
+    if (e.range.getValue() !== true) return;
+    try {
+      refreshAllPayroll(e.source);
+    } finally {
+      e.range.setValue(false);
+    }
+    return;
+  }
   if (e.range.getColumn() !== 2 || e.range.getRow() < 1 || e.range.getRow() > 3) return;
 
   refreshAllPayroll(e.source);
+}
+
+function onOpen() {
+  ensureAllPayrollRefreshControl(SpreadsheetApp.getActiveSpreadsheet());
 }
 
 function ensureStaffTab(ss, staffName) {
@@ -724,6 +739,21 @@ function ensureAllPayrollSheet(ss) {
   allPayrollSheet.getRange("B2:B3")
     .setDataValidation(dateRule)
     .setNumberFormat("dd-mmm-yyyy");
+  ensureAllPayrollRefreshControl(ss);
+}
+
+function ensureAllPayrollRefreshControl(ss) {
+  const allPayrollSheet = ss.getSheetByName("All Payroll");
+  if (!allPayrollSheet) return;
+
+  const refreshCell = allPayrollSheet.getRange("C1");
+  const validation = refreshCell.getDataValidation();
+  if (!validation || validation.getCriteriaType() !== SpreadsheetApp.DataValidationCriteria.CHECKBOX) {
+    refreshCell.clearContent();
+    refreshCell.setDataValidation(SpreadsheetApp.newDataValidation().requireCheckbox().build());
+  }
+  const labelCell = allPayrollSheet.getRange("D1");
+  if (!labelCell.getValue()) labelCell.setValue("Refresh All Payroll");
 }
 
 function refreshAllPayroll(ss) {
