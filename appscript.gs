@@ -195,7 +195,11 @@ function doPost(e) {
         clearFailedAttempts(cache, rateKey);
         const token = Utilities.getUuid();
         cache.put("sess_" + token, staffName, SESSION_TTL_SECONDS);
-        return jsonResponse({ status: "success", token: token });
+        return jsonResponse({
+          status: "success",
+          token: token,
+          expiresInSeconds: SESSION_TTL_SECONDS
+        });
       }
 
       recordFailedAttempt(cache, rateKey);

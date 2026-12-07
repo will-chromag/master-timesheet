@@ -892,10 +892,14 @@
     // CONFIGURATION & STATE
     // -------------------------------------------------------------
     const PRIMARY_URL = "https://script.google.com/macros/s/AKfycbzC4MUbgItHnLffi9Zh_Z1G8hbNGdYOpArgUylPkY5ALFs-NFweKwDUC3bk1lCGyKXH/exec";
+    const SESSION_EXPIRY_STORAGE_KEY = "chromag_token_expires_at";
+    const FALLBACK_SESSION_TTL_SECONDS = 4 * 60 * 60;
+    const SESSION_REAUTH_BUFFER_SECONDS = 60;
 
     let SCRIPT_URL = localStorage.getItem("chromag_script_url") || PRIMARY_URL;
     let currentAdminPassword = "";
     let sessionToken = localStorage.getItem("chromag_token") || "";
+    let sessionExpiryTimer = null;
 
     let staffRoster = [
       { name: "Claire Buchar" },
@@ -937,6 +941,7 @@
       currentUser = "";
       localStorage.removeItem("chromag_user");
       localStorage.removeItem("chromag_token");
+      localStorage.removeItem(SESSION_EXPIRY_STORAGE_KEY);
       sessionToken = "";
     }
 
@@ -944,6 +949,36 @@
     let syncTimer = null;
     const pendingSyncPayloads = new Map();
     let syncInProgress = false;
+
+    function pendingSyncStorageKey(name) {
+      return `pending_sync_${name}`;
+    }
+
+    function restorePendingSyncPayloads() {
+      pendingSyncPayloads.clear();
+      if (!currentUser) return;
+
+      try {
+        const saved = JSON.parse(localStorage.getItem(pendingSyncStorageKey(currentUser)) || "[]");
+        if (!Array.isArray(saved)) return;
+        saved.forEach(payload => {
+          if (!payload || payload.staffName !== currentUser || !payload.dateStr) return;
+          const entryId = String(payload.entryId || "");
+          if (!/^[1-9]\d*$/.test(entryId)) return;
+          pendingSyncPayloads.set(`${payload.dateStr}_${entryId}`, payload);
+        });
+      } catch (error) {
+        console.error("Could not restore pending timesheet changes.", error);
+      }
+    }
+
+    function persistPendingSyncPayloads() {
+      if (!currentUser) return;
+      localStorage.setItem(
+        pendingSyncStorageKey(currentUser),
+        JSON.stringify(Array.from(pendingSyncPayloads.values()))
+      );
+    }
 
     const keyBuffers = {};
 
@@ -964,6 +999,8 @@
     // INITIALIZATION
     // -------------------------------------------------------------
     window.addEventListener("DOMContentLoaded", () => {
+      document.addEventListener("visibilitychange", checkSessionExpiry);
+      window.addEventListener("focus", checkSessionExpiry);
       calculateCurrentPeriodOffset();
       fetchStaffRosterFromSheet();
 
@@ -971,10 +1008,19 @@
         openPicker();
       } else if (!sessionToken) {
         updateActiveUser(currentUser);
-        requestUserPin({ name: currentUser });
+        requestUserPin({ name: currentUser }, "Enter your PIN to access your timesheet.", true);
       } else {
         updateActiveUser(currentUser);
-        loadUserDataFromSheet();
+        if (scheduleSessionExpiry()) {
+          restorePendingSyncPayloads();
+          if (pendingSyncPayloads.size > 0) {
+            flushPendingSync().then(() => {
+              if (sessionToken) loadUserDataFromSheet();
+            });
+          } else {
+            loadUserDataFromSheet();
+          }
+        }
       }
 
       renderPeriod();
@@ -990,11 +1036,44 @@
 
     function handleSessionExpired() {
       sessionToken = "";
+      clearTimeout(sessionExpiryTimer);
       localStorage.removeItem("chromag_token");
+      localStorage.removeItem(SESSION_EXPIRY_STORAGE_KEY);
       setSyncStatus("PIN required to sync", "error");
       if (currentUser && document.getElementById("pinModal").classList.contains("hidden")) {
-        requestUserPin({ name: currentUser }, "Session expired. Re-enter PIN to sync.");
+        requestUserPin({ name: currentUser }, "Session expired. Re-enter your PIN to continue.", true);
       }
+    }
+
+    function scheduleSessionExpiry() {
+      clearTimeout(sessionExpiryTimer);
+      if (!sessionToken) return false;
+
+      const expiresAt = Number(localStorage.getItem(SESSION_EXPIRY_STORAGE_KEY));
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        handleSessionExpired();
+        return false;
+      }
+
+      sessionExpiryTimer = setTimeout(handleSessionExpired, expiresAt - Date.now());
+      return true;
+    }
+
+    function checkSessionExpiry() {
+      if (!sessionToken) return;
+      const expiresAt = Number(localStorage.getItem(SESSION_EXPIRY_STORAGE_KEY));
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        handleSessionExpired();
+      }
+    }
+
+    function saveAuthenticatedSession(token, expiresInSeconds) {
+      const sessionLifetime = Number(expiresInSeconds) || FALLBACK_SESSION_TTL_SECONDS;
+      const reauthenticateAfter = Math.max(0, sessionLifetime - SESSION_REAUTH_BUFFER_SECONDS);
+      sessionToken = token;
+      localStorage.setItem("chromag_token", sessionToken);
+      localStorage.setItem(SESSION_EXPIRY_STORAGE_KEY, String(Date.now() + reauthenticateAfter * 1000));
+      scheduleSessionExpiry();
     }
 
     // -------------------------------------------------------------
@@ -1065,12 +1144,13 @@
       renderStaffOptions(staffRoster.filter(m => m.name.toLowerCase().includes(q)));
     }
 
-    function requestUserPin(member, customMessage = "") {
+    function requestUserPin(member, customMessage = "", requireReauthentication = false) {
       selectedUserForPin = member;
       document.getElementById("pickerModal").classList.add("hidden");
       document.getElementById("pinModalTitle").textContent = member.name;
       document.getElementById("userPinInput").value = "";
       document.getElementById("pinErrorMsg").textContent = customMessage;
+      document.getElementById("cancelPinBtn").hidden = requireReauthentication;
       document.getElementById("pinModal").classList.remove("hidden");
       setTimeout(() => document.getElementById("userPinInput").focus(), 150);
     }
@@ -1123,16 +1203,18 @@
         }
 
         currentUser = selectedMember.name;
-        sessionToken = result.token;
+        saveAuthenticatedSession(result.token, result.expiresInSeconds);
         localStorage.setItem("chromag_user", currentUser);
-        localStorage.setItem("chromag_token", sessionToken);
+        restorePendingSyncPayloads();
         updateActiveUser(currentUser);
         document.getElementById("pinModal").classList.add("hidden");
         selectedUserForPin = null;
 
         renderPeriod();
         if (pendingSyncPayloads.size > 0) {
-          flushPendingSync();
+          flushPendingSync().then(() => {
+            if (sessionToken) loadUserDataFromSheet();
+          });
         } else {
           loadUserDataFromSheet();
         }
@@ -1380,8 +1462,11 @@
 
         if (data.status === "success") {
           const userPrefix = `entry_${currentUser}_`;
+          const pendingDates = new Set(
+            Array.from(pendingSyncPayloads.values(), payload => payload.dateStr)
+          );
           Object.keys(localStorage).forEach(key => {
-            if (key.startsWith(userPrefix)) {
+            if (key.startsWith(userPrefix) && !pendingDates.has(key.slice(userPrefix.length))) {
               localStorage.removeItem(key);
             }
           });
@@ -1392,6 +1477,16 @@
             dayEntries.push(entry);
             entriesByDate.set(entry.dateStr, dayEntries);
           });
+
+          pendingSyncPayloads.forEach(payload => {
+            const dayEntries = entriesByDate.get(payload.dateStr) || [];
+            const remainingEntries = dayEntries.filter(
+              entry => String(entry.entryId || "1") !== String(payload.entryId)
+            );
+            if (payload.action !== "deleteEntry") remainingEntries.push(payload);
+            entriesByDate.set(payload.dateStr, remainingEntries);
+          });
+
           entriesByDate.forEach((entries, dateStr) => saveDayEntries(dateStr, normalizePunchEntries(entries, dateStr)));
 
           renderPeriod();
@@ -1978,6 +2073,7 @@
       const payload = { staffName: currentUser, ...entry };
       const syncKey = `${payload.dateStr}_${payload.entryId || "main"}`;
       pendingSyncPayloads.set(syncKey, payload);
+      persistPendingSyncPayloads();
       clearTimeout(syncTimer);
 
       syncTimer = setTimeout(flushPendingSync, 600);
@@ -1996,7 +2092,6 @@
       try {
         while (pendingSyncPayloads.size > 0) {
           const [syncKey, payload] = pendingSyncPayloads.entries().next().value;
-          pendingSyncPayloads.delete(syncKey);
           try {
             const res = await fetch(SCRIPT_URL, {
               method: "POST",
@@ -2005,17 +2100,18 @@
             });
             const resp = await res.json();
             if (resp.status === "unauthorized") {
-              pendingSyncPayloads.set(syncKey, payload);
               handleSessionExpired();
               failed = true;
               break;
             }
             if (resp.status !== "success" && resp.status !== "not_found") {
-              pendingSyncPayloads.set(syncKey, payload);
               throw new Error(resp.message || "Sync rejected");
             }
+            if (pendingSyncPayloads.get(syncKey) === payload) {
+              pendingSyncPayloads.delete(syncKey);
+              persistPendingSyncPayloads();
+            }
           } catch (error) {
-            pendingSyncPayloads.set(syncKey, payload);
             throw error;
           }
         }
