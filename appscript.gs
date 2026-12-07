@@ -284,6 +284,42 @@ function doPost(e) {
       });
     }
 
+    if (data.action === "syncEntries") {
+      if (!Array.isArray(data.entries) || data.entries.length === 0 || data.entries.length > 50) {
+        return jsonResponse({ status: "error", message: "Invalid entry batch" });
+      }
+
+      const entries = data.entries.map(entry => {
+        const targetDate = String(entry.dateStr || "").trim();
+        const entryId = entry.entryId === undefined || entry.entryId === null || entry.entryId === ""
+          ? "1"
+          : String(entry.entryId).trim();
+        return {
+          action: entry.action,
+          dateStr: targetDate,
+          entryId,
+          startTime: entry.startTime || "",
+          endTime: entry.endTime || "",
+          totalHours: entry.totalHours !== undefined ? entry.totalHours : 0,
+          notes: entry.notes || ""
+        };
+      });
+
+      if (entries.some(entry =>
+        !entry.dateStr ||
+        !/^[1-9]\d*$/.test(entry.entryId) ||
+        !Number.isSafeInteger(Number(entry.entryId)) ||
+        (entry.action === "deleteEntry" && entry.entryId === "1")
+      )) {
+        return jsonResponse({ status: "error", message: "Invalid staff name, date, or entry ID" });
+      }
+
+      const changed = syncStaffEntries(ss, staffName, entries);
+      if (changed) refreshAllPayroll(ss);
+      SpreadsheetApp.flush();
+      return jsonResponse({ status: "success" });
+    }
+
     const targetDate = String(data.dateStr || "").trim();
     const entryId = data.entryId === undefined || data.entryId === null || data.entryId === ""
       ? "1"
@@ -381,6 +417,88 @@ function doPost(e) {
   }
 }
 
+function getStaffEntryKey(dateValue, entryId, timeZone) {
+  const dateStr = dateValue instanceof Date
+    ? Utilities.formatDate(dateValue, timeZone, "yyyy-MM-dd")
+    : String(dateValue || "").replace(/^'/, "").trim();
+  return `${dateStr}_${String(entryId || "1").trim() || "1"}`;
+}
+
+function syncStaffEntries(ss, staffName, entries) {
+  const saves = entries.filter(entry => entry.action !== "deleteEntry");
+  const deletes = entries.filter(entry => entry.action === "deleteEntry");
+  let sheet = ss.getSheetByName(staffName);
+  if (!sheet && saves.length === 0) return false;
+
+  if (!sheet) {
+    sheet = ensureStaffTab(ss, staffName);
+  } else {
+    ensureEntryIds(sheet);
+  }
+  if (saves.length > 0) registerStaffInSummary(ss, staffName);
+
+  const timeZone = Session.getScriptTimeZone() || "GMT";
+  let deletedRows = 0;
+  if (deletes.length > 0 && sheet.getLastRow() > 1) {
+    const deleteKeys = new Set(deletes.map(entry => `${entry.dateStr}_${entry.entryId}`));
+    const existingRows = sheet.getRange(2, 2, sheet.getLastRow() - 1, 6).getValues();
+    const rowsToDelete = [];
+    existingRows.forEach((row, index) => {
+      if (deleteKeys.has(getStaffEntryKey(row[0], row[5], timeZone))) {
+        rowsToDelete.push(index + 2);
+      }
+    });
+    deletedRows = rowsToDelete.length;
+    rowsToDelete.sort((a, b) => b - a).forEach(rowIndex => sheet.deleteRow(rowIndex));
+  }
+
+  if (saves.length === 0) return deletedRows > 0;
+
+  const lastRow = sheet.getLastRow();
+  const rowByKey = new Map();
+  if (lastRow > 1) {
+    const existingRows = sheet.getRange(2, 2, lastRow - 1, 6).getValues();
+    existingRows.forEach((row, index) => {
+      rowByKey.set(getStaffEntryKey(row[0], row[5], timeZone), index + 2);
+    });
+  }
+
+  const updatedRows = new Map();
+  const newRows = new Map();
+  saves.forEach(entry => {
+    const key = `${entry.dateStr}_${entry.entryId}`;
+    const rowValues = [
+      new Date(),
+      "'" + entry.dateStr,
+      entry.startTime,
+      entry.endTime,
+      entry.totalHours,
+      entry.notes,
+      Number(entry.entryId)
+    ];
+    const rowIndex = rowByKey.get(key);
+    if (rowIndex) {
+      updatedRows.set(rowIndex, rowValues);
+    } else {
+      newRows.set(key, rowValues);
+      rowByKey.set(key, -1);
+    }
+  });
+
+  updatedRows.forEach((rowValues, rowIndex) => {
+    sheet.getRange(rowIndex, 1, 1, 7).setValues([rowValues]);
+  });
+
+  if (newRows.size > 0) {
+    const rows = Array.from(newRows.values());
+    const firstNewRow = sheet.getLastRow() + 1;
+    sheet.getRange(firstNewRow, 2, rows.length, 1).setNumberFormat("@");
+    sheet.getRange(firstNewRow, 1, rows.length, 7).setValues(rows);
+  }
+
+  return true;
+}
+
 function onEdit(e) {
   if (!e || !e.range) return;
   const sheet = e.range.getSheet();
@@ -456,7 +574,9 @@ function ensureEntryIds(sheet) {
     });
   });
 
-  sheet.getRange(2, 7, outputIds.length, 1).setValues(outputIds);
+  if (outputIds.some((entry, index) => entry[0] !== rows[index][5])) {
+    sheet.getRange(2, 7, outputIds.length, 1).setValues(outputIds);
+  }
 }
 
 function registerStaffInSummary(ss, staffName) {

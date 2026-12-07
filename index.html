@@ -2076,7 +2076,7 @@
       persistPendingSyncPayloads();
       clearTimeout(syncTimer);
 
-      syncTimer = setTimeout(flushPendingSync, 600);
+      syncTimer = setTimeout(flushPendingSync, 250);
     }
 
     async function flushPendingSync() {
@@ -2091,29 +2091,41 @@
 
       try {
         while (pendingSyncPayloads.size > 0) {
-          const [syncKey, payload] = pendingSyncPayloads.entries().next().value;
-          try {
-            const res = await fetch(SCRIPT_URL, {
-              method: "POST",
-              headers: { "Content-Type": "text/plain;charset=utf-8" },
-              body: JSON.stringify({ ...payload, token: sessionToken })
-            });
-            const resp = await res.json();
-            if (resp.status === "unauthorized") {
-              handleSessionExpired();
-              failed = true;
-              break;
-            }
-            if (resp.status !== "success" && resp.status !== "not_found") {
-              throw new Error(resp.message || "Sync rejected");
-            }
+          const batch = Array.from(pendingSyncPayloads.entries()).slice(0, 25);
+          const res = await fetch(SCRIPT_URL, {
+            method: "POST",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify({
+              action: "syncEntries",
+              staffName: currentUser,
+              token: sessionToken,
+              entries: batch.map(([, payload]) => ({
+                action: payload.action,
+                dateStr: payload.dateStr,
+                entryId: payload.entryId || "1",
+                startTime: payload.startTime || "",
+                endTime: payload.endTime || "",
+                totalHours: payload.totalHours !== undefined ? payload.totalHours : 0,
+                notes: payload.notes || ""
+              }))
+            })
+          });
+          const resp = await res.json();
+          if (resp.status === "unauthorized") {
+            handleSessionExpired();
+            failed = true;
+            break;
+          }
+          if (resp.status !== "success") {
+            throw new Error(resp.message || "Sync rejected");
+          }
+
+          batch.forEach(([syncKey, payload]) => {
             if (pendingSyncPayloads.get(syncKey) === payload) {
               pendingSyncPayloads.delete(syncKey);
-              persistPendingSyncPayloads();
             }
-          } catch (error) {
-            throw error;
-          }
+          });
+          persistPendingSyncPayloads();
         }
         if (!failed) {
           setSyncStatus(`Synced to ${currentUser}'s tab ✓`, "normal");

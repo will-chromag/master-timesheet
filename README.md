@@ -9,7 +9,8 @@ another punch; additional punches receive the next numeric ID for that date,
 and **×** removes only additional punches. IDs are saved with the rows so a
 different browser can load and update the same punches without duplicating
 them. Unsynced changes are retained across reloads and retried before the app
-reloads sheet data. Each punch row has its own **In**, **Out**, and **Clear**
+reloads sheet data. Pending entries are synced in batches, reducing repeated
+payroll refreshes. Each punch row has its own **In**, **Out**, and **Clear**
 controls.
 The app prompts for a PIN shortly before the four-hour server session expires,
 and checks again when a backgrounded tab is reopened. Unsynced changes are
