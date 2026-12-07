@@ -9,9 +9,10 @@ another punch; additional punches receive the next numeric ID for that date,
 and **×** removes only additional punches. IDs are saved with the rows so a
 different browser can load and update the same punches without duplicating
 them. Unsynced changes are retained across reloads and retried before the app
-reloads sheet data. Pending entries are synced in batches, reducing repeated
-payroll refreshes. Each punch row has its own **In**, **Out**, and **Clear**
-controls.
+reloads sheet data. Pending entries are synced in batches. The All Payroll
+report refreshes when its period is changed or the staff roster is saved, not on
+every app load or punch save. Each punch row has its own **In**, **Out**, and
+**Clear** controls.
 The app prompts for a PIN shortly before the four-hour server session expires,
 and checks again when a backgrounded tab is reopened. Unsynced changes are
 retained while you sign in again.
@@ -41,7 +42,7 @@ When updating the app, deploy the latest `appscript.gs` as a new version of the
 Apps Script web app as well as serving the updated `index.html`. The script adds
 an `Entry ID` column to employee tabs automatically when they are next read or
 written, and populates the Payroll Summary average formulas when the roster is
-loaded.
+saved.
 
 Employee PINs are verified by the Apps Script against the current `Staff` sheet
 on each PIN prompt. The app does not accept a cached or built-in PIN when the

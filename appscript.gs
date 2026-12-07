@@ -62,12 +62,6 @@ function doGet(e) {
         staffSheet.getRange(2, 1, rows.length, 2).setValues(rows);
       }
 
-      ensurePayrollSummaryLayout(ss);
-      ensurePayrollAverageColumn(ss);
-      ensurePayrollSummaryFormulas(ss);
-      ensureAllPayrollSheet(ss);
-      refreshAllPayroll(ss);
-
       const lastRow = staffSheet.getLastRow();
       const staffList = [];
       if (lastRow > 1) {
@@ -152,13 +146,25 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  const requestStartedAt = Date.now();
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  let lockWaitMs = 0;
+  let lockAcquired = false;
+  let action = "unknown";
+  let syncDurationMs = 0;
+
+  function acquireScriptLock() {
+    const lockWaitStartedAt = Date.now();
+    lock.waitLock(15000);
+    lockWaitMs += Date.now() - lockWaitStartedAt;
+    lockAcquired = true;
+  }
 
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const cache = CacheService.getScriptCache();
     const data = JSON.parse(e.postData.contents);
+    action = data.action || "saveEntry";
     const validAdminPassword = getStoredAdminPassword();
 
     // 1. Verify Employee PIN & Issue Session Token
@@ -242,6 +248,7 @@ function doPost(e) {
         return jsonResponse({ status: "error", message: "Unauthorized: Invalid password" });
       }
 
+      acquireScriptLock();
       let staffSheet = ss.getSheetByName("Staff");
       if (!staffSheet) {
         staffSheet = ss.insertSheet("Staff");
@@ -314,10 +321,18 @@ function doPost(e) {
         return jsonResponse({ status: "error", message: "Invalid staff name, date, or entry ID" });
       }
 
-      const changed = syncStaffEntries(ss, staffName, entries);
-      if (changed) refreshAllPayroll(ss);
-      SpreadsheetApp.flush();
-      return jsonResponse({ status: "success" });
+      acquireScriptLock();
+      const syncStartedAt = Date.now();
+      syncStaffEntries(ss, staffName, entries);
+      syncDurationMs = Date.now() - syncStartedAt;
+      return jsonResponse({
+        status: "success",
+        timing: {
+          lockWaitMs,
+          syncDurationMs,
+          totalMs: Date.now() - requestStartedAt
+        }
+      });
     }
 
     const targetDate = String(data.dateStr || "").trim();
@@ -329,91 +344,44 @@ function doPost(e) {
       return jsonResponse({ status: "error", message: "Invalid staff name, date, or entry ID" });
     }
 
-    if (data.action === "deleteEntry") {
-      if (entryId === "1") {
-        return jsonResponse({ status: "error", message: "The main entry cannot be removed" });
-      }
+    if (data.action === "deleteEntry" && entryId === "1") {
+      return jsonResponse({ status: "error", message: "The main entry cannot be removed" });
+    }
 
-      const sheet = ss.getSheetByName(staffName);
-      if (!sheet) {
-        return jsonResponse({ status: "not_found" });
-      }
-      ensureEntryIds(sheet);
-
-      const lastRow = sheet.getLastRow();
-      if (lastRow > 1) {
-        const rows = sheet.getRange(2, 2, lastRow - 1, 6).getValues();
-        const timeZone = Session.getScriptTimeZone() || "GMT";
-        for (let i = 0; i < rows.length; i++) {
-          const dateValue = rows[i][0];
-          const rowDate = dateValue instanceof Date
-            ? Utilities.formatDate(dateValue, timeZone, "yyyy-MM-dd")
-            : String(dateValue).replace(/^'/, "").trim();
-          const rowEntryId = String(rows[i][5] || "").trim() || "1";
-          if (rowDate === targetDate && rowEntryId === entryId) {
-            sheet.deleteRow(i + 2);
-            refreshAllPayroll(ss);
-            SpreadsheetApp.flush();
-            return jsonResponse({ status: "success", deleted: true });
-          }
-        }
-      }
-
+    acquireScriptLock();
+    const syncStartedAt = Date.now();
+    const changed = syncStaffEntries(ss, staffName, [{
+      action: data.action,
+      dateStr: targetDate,
+      entryId,
+      startTime: data.startTime || "",
+      endTime: data.endTime || "",
+      totalHours: data.totalHours !== undefined ? data.totalHours : 0,
+      notes: data.notes || ""
+    }]);
+    syncDurationMs = Date.now() - syncStartedAt;
+    if (data.action === "deleteEntry" && !changed) {
       return jsonResponse({ status: "not_found" });
     }
-
-    let sheet = ensureStaffTab(ss, staffName);
-    ensureEntryIds(sheet);
-    registerStaffInSummary(ss, staffName);
-
-    const lastRow = sheet.getLastRow();
-    let rowIndex = -1;
-
-    if (lastRow > 1) {
-      const existingRows = sheet.getRange(2, 2, lastRow - 1, 6).getValues();
-      for (let i = 0; i < existingRows.length; i++) {
-        let val = existingRows[i][0];
-        let valStr = "";
-        if (val instanceof Date) {
-          valStr = Utilities.formatDate(val, Session.getScriptTimeZone() || "GMT", "yyyy-MM-dd");
-        } else {
-          valStr = String(val).replace(/^'/, "").trim();
-        }
-        const existingEntryId = String(existingRows[i][5] || "").trim() || "1";
-
-        if (valStr === targetDate && existingEntryId === entryId) {
-          rowIndex = i + 2;
-          break;
-        }
+    return jsonResponse({
+      status: "success",
+      timing: {
+        lockWaitMs,
+        syncDurationMs,
+        totalMs: Date.now() - requestStartedAt
       }
-    }
-
-    const rowValues = [
-      new Date(),
-      "'" + targetDate,
-      data.startTime || "",
-      data.endTime || "",
-      data.totalHours !== undefined ? data.totalHours : 0,
-      data.notes || "",
-      Number(entryId)
-    ];
-
-    if (rowIndex > 0) {
-      sheet.getRange(rowIndex, 1, 1, 7).setValues([rowValues]);
-    } else {
-      const targetRow = lastRow + 1;
-      sheet.getRange(targetRow, 2).setNumberFormat("@");
-      sheet.getRange(targetRow, 1, 1, 7).setValues([rowValues]);
-    }
-
-    refreshAllPayroll(ss);
-    SpreadsheetApp.flush();
-    return jsonResponse({ status: "success", row: rowIndex });
+    });
 
   } catch (error) {
     return jsonResponse({ status: "error", message: error.toString() });
   } finally {
-    lock.releaseLock();
+    console.log(JSON.stringify({
+      action,
+      lockWaitMs,
+      syncDurationMs,
+      totalMs: Date.now() - requestStartedAt
+    }));
+    if (lockAcquired) lock.releaseLock();
   }
 }
 
@@ -432,10 +400,12 @@ function syncStaffEntries(ss, staffName, entries) {
 
   if (!sheet) {
     sheet = ensureStaffTab(ss, staffName);
+    if (saves.length > 0) registerStaffInSummary(ss, staffName);
   } else {
-    ensureEntryIds(sheet);
+    if (sheet.getRange(1, 7).getValue() !== "Entry ID") {
+      ensureEntryIds(sheet);
+    }
   }
-  if (saves.length > 0) registerStaffInSummary(ss, staffName);
 
   const timeZone = Session.getScriptTimeZone() || "GMT";
   let deletedRows = 0;
@@ -485,9 +455,21 @@ function syncStaffEntries(ss, staffName, entries) {
     }
   });
 
-  updatedRows.forEach((rowValues, rowIndex) => {
-    sheet.getRange(rowIndex, 1, 1, 7).setValues([rowValues]);
-  });
+  const updates = Array.from(updatedRows.entries()).sort((a, b) => a[0] - b[0]);
+  let updateStart = 0;
+  while (updateStart < updates.length) {
+    let updateEnd = updateStart + 1;
+    while (
+      updateEnd < updates.length &&
+      updates[updateEnd][0] === updates[updateEnd - 1][0] + 1
+    ) {
+      updateEnd += 1;
+    }
+    const updateGroup = updates.slice(updateStart, updateEnd);
+    sheet.getRange(updateGroup[0][0], 1, updateGroup.length, 7)
+      .setValues(updateGroup.map(([, rowValues]) => rowValues));
+    updateStart = updateEnd;
+  }
 
   if (newRows.size > 0) {
     const rows = Array.from(newRows.values());
@@ -505,13 +487,7 @@ function onEdit(e) {
   if (sheet.getName() !== "All Payroll") return;
   if (e.range.getColumn() !== 2 || e.range.getRow() < 1 || e.range.getRow() > 3) return;
 
-  const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
-  try {
-    refreshAllPayroll(e.source);
-  } finally {
-    lock.releaseLock();
-  }
+  refreshAllPayroll(e.source);
 }
 
 function ensureStaffTab(ss, staffName) {

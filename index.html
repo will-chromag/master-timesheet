@@ -2088,6 +2088,7 @@
 
       syncInProgress = true;
       let failed = false;
+      let lastServerTiming = null;
 
       try {
         while (pendingSyncPayloads.size > 0) {
@@ -2119,6 +2120,7 @@
           if (resp.status !== "success") {
             throw new Error(resp.message || "Sync rejected");
           }
+          lastServerTiming = resp.timing || null;
 
           batch.forEach(([syncKey, payload]) => {
             if (pendingSyncPayloads.get(syncKey) === payload) {
@@ -2128,7 +2130,12 @@
           persistPendingSyncPayloads();
         }
         if (!failed) {
-          setSyncStatus(`Synced to ${currentUser}'s tab ✓`, "normal");
+          const timingLabel = lastServerTiming
+            ? ` (${(lastServerTiming.totalMs / 1000).toFixed(1)}s total; ` +
+              `${(lastServerTiming.lockWaitMs / 1000).toFixed(1)}s waiting; ` +
+              `${(lastServerTiming.syncDurationMs / 1000).toFixed(1)}s writing)`
+            : "";
+          setSyncStatus(`Synced to ${currentUser}'s tab ✓${timingLabel}`, "normal");
         }
       } catch (error) {
         failed = true;
