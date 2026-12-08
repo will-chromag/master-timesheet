@@ -9,6 +9,7 @@ const DEFAULT_STAFF = [
 const SESSION_TTL_SECONDS = 4 * 60 * 60; // 4 hours
 const MAX_AUTH_ATTEMPTS = 5;
 const LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+const SYNC_API_VERSION = 2;
 
 function getStoredAdminPassword() {
   const pwd = PropertiesService.getScriptProperties().getProperty("ADMIN_PASSWORD");
@@ -90,57 +91,70 @@ function doGet(e) {
         message: "Session expired or invalid. Please enter your PIN."
       });
     }
-
-    const sheet = ss.getSheetByName(staffName);
-    if (!sheet) {
-      return jsonResponse({ status: "not_found", entries: [] });
+    if (String(e.parameter.apiVersion || "") !== String(SYNC_API_VERSION)) {
+      return jsonResponse({
+        status: "unauthorized",
+        message: "Update the timesheet app before loading saved hours."
+      });
     }
 
-    ensureEntryIds(sheet);
-    const lastRow = sheet.getLastRow();
-    if (lastRow <= 1) {
-      return jsonResponse({ status: "success", entries: [] });
+    const lock = LockService.getScriptLock();
+    lock.waitLock(15000);
+    try {
+      const sheet = ss.getSheetByName(staffName);
+      if (!sheet) {
+        return jsonResponse({ status: "not_found", entries: [], apiVersion: SYNC_API_VERSION });
+      }
+
+      ensureEntryIds(sheet);
+      const lastRow = sheet.getLastRow();
+      if (lastRow <= 1) {
+        return jsonResponse({ status: "success", entries: [], apiVersion: SYNC_API_VERSION });
+      }
+
+      const data = sheet.getRange(2, 1, lastRow - 1, 7).getValues();
+      const timeZone = Session.getScriptTimeZone() || "GMT";
+      const entries = [];
+
+      function formatTimeValue(val) {
+        if (!val) return "";
+        if (val instanceof Date) {
+          return Utilities.formatDate(val, timeZone, "HH:mm");
+        }
+        const str = String(val).trim();
+        const match = str.match(/^(\d{1,2}):(\d{2})/);
+        if (match) {
+          return match[1].padStart(2, "0") + ":" + match[2];
+        }
+        return "";
+      }
+
+      for (let i = 0; i < data.length; i++) {
+        let val = data[i][1];
+        let dateStr = "";
+        if (val instanceof Date) {
+          dateStr = Utilities.formatDate(val, timeZone, "yyyy-MM-dd");
+        } else {
+          dateStr = String(val).replace(/^'/, "").trim();
+        }
+
+        if (dateStr) {
+          entries.push({
+            dateStr: dateStr,
+            startTime: formatTimeValue(data[i][2]),
+            endTime: formatTimeValue(data[i][3]),
+            totalHours: Number(data[i][4]) || 0,
+            notes: String(data[i][5] || ""),
+            entryId: String(data[i][6] || "").trim() || "1",
+            revision: data[i][0] instanceof Date ? data[i][0].getTime() : null
+          });
+        }
+      }
+
+      return jsonResponse({ status: "success", entries: entries, apiVersion: SYNC_API_VERSION });
+    } finally {
+      lock.releaseLock();
     }
-
-    const data = sheet.getRange(2, 2, lastRow - 1, 6).getValues();
-    const timeZone = Session.getScriptTimeZone() || "GMT";
-    const entries = [];
-
-    function formatTimeValue(val) {
-      if (!val) return "";
-      if (val instanceof Date) {
-        return Utilities.formatDate(val, timeZone, "HH:mm");
-      }
-      const str = String(val).trim();
-      const match = str.match(/^(\d{1,2}):(\d{2})/);
-      if (match) {
-        return match[1].padStart(2, "0") + ":" + match[2];
-      }
-      return "";
-    }
-
-    for (let i = 0; i < data.length; i++) {
-      let val = data[i][0];
-      let dateStr = "";
-      if (val instanceof Date) {
-        dateStr = Utilities.formatDate(val, timeZone, "yyyy-MM-dd");
-      } else {
-        dateStr = String(val).replace(/^'/, "").trim();
-      }
-
-      if (dateStr) {
-        entries.push({
-          dateStr: dateStr,
-          startTime: formatTimeValue(data[i][1]),
-          endTime: formatTimeValue(data[i][2]),
-          totalHours: Number(data[i][3]) || 0,
-          notes: String(data[i][4] || ""),
-          entryId: String(data[i][5] || "").trim() || "1"
-        });
-      }
-    }
-
-    return jsonResponse({ status: "success", entries: entries });
 
   } catch (error) {
     return jsonResponse({ status: "error", message: error.toString() });
@@ -294,6 +308,9 @@ function doPost(e) {
     }
 
     if (data.action === "syncEntries") {
+      if (data.apiVersion !== SYNC_API_VERSION) {
+        return jsonResponse({ status: "error", message: "Update the timesheet app before syncing" });
+      }
       if (!Array.isArray(data.entries) || data.entries.length === 0 || data.entries.length > 50) {
         return jsonResponse({ status: "error", message: "Invalid entry batch" });
       }
@@ -314,21 +331,59 @@ function doPost(e) {
         };
       });
 
+      entries.forEach((entry, index) => {
+        const source = data.entries[index];
+        if (Object.prototype.hasOwnProperty.call(source, "expectedRevision")) {
+          entry.expectedRevision = source.expectedRevision === null
+            ? null
+            : Number(source.expectedRevision);
+        }
+        if (Object.prototype.hasOwnProperty.call(source, "expectedEntry")) {
+          entry.expectedEntry = source.expectedEntry === null
+            ? null
+            : {
+              startTime: String(source.expectedEntry.startTime || ""),
+              endTime: String(source.expectedEntry.endTime || ""),
+              totalHours: Number(source.expectedEntry.totalHours),
+              notes: String(source.expectedEntry.notes || "")
+            };
+        }
+      });
+
       if (entries.some(entry =>
         !entry.dateStr ||
         !/^[1-9]\d*$/.test(entry.entryId) ||
         !Number.isSafeInteger(Number(entry.entryId)) ||
-        (entry.action === "deleteEntry" && entry.entryId === "1")
+        (entry.action === "deleteEntry" && entry.entryId === "1") ||
+        (entry.action !== undefined && entry.action !== "deleteEntry") ||
+        (entry.expectedRevision !== undefined &&
+          entry.expectedRevision !== null &&
+          !Number.isFinite(entry.expectedRevision)) ||
+        (entry.expectedEntry !== undefined &&
+          entry.expectedEntry !== null &&
+          !Number.isFinite(entry.expectedEntry.totalHours))
       )) {
         return jsonResponse({ status: "error", message: "Invalid staff name, date, or entry ID" });
       }
 
       acquireScriptLock();
+      const conflicts = findStaffEntryConflicts(ss, staffName, entries);
+      if (conflicts.length > 0) {
+        return jsonResponse({ status: "conflict", conflicts });
+      }
+
       const syncStartedAt = Date.now();
       syncStaffEntries(ss, staffName, entries);
+      SpreadsheetApp.flush();
+      const revisions = verifyStaffEntries(ss, staffName, entries);
+      if (!revisions) {
+        return jsonResponse({ status: "error", message: "Sheet write could not be verified" });
+      }
       syncDurationMs = Date.now() - syncStartedAt;
       return jsonResponse({
         status: "success",
+        apiVersion: SYNC_API_VERSION,
+        revisions,
         timing: {
           lockWaitMs,
           syncDurationMs,
@@ -392,6 +447,127 @@ function getStaffEntryKey(dateValue, entryId, timeZone) {
     ? Utilities.formatDate(dateValue, timeZone, "yyyy-MM-dd")
     : String(dateValue || "").replace(/^'/, "").trim();
   return `${dateStr}_${String(entryId || "1").trim() || "1"}`;
+}
+
+function formatStaffTimeValue(value, timeZone) {
+  if (!value) return "";
+  if (value instanceof Date) {
+    return Utilities.formatDate(value, timeZone, "HH:mm");
+  }
+  const match = String(value).trim().match(/^(\d{1,2}):(\d{2})/);
+  return match ? `${match[1].padStart(2, "0")}:${match[2]}` : "";
+}
+
+function getStaffEntryRevision(value) {
+  return value instanceof Date ? value.getTime() : null;
+}
+
+function getStaffEntriesByKey(ss, staffName) {
+  const sheet = ss.getSheetByName(staffName);
+  if (!sheet || sheet.getLastRow() <= 1) return new Map();
+  const timeZone = Session.getScriptTimeZone() || "GMT";
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 7).getValues();
+  const entries = new Map();
+  rows.forEach(row => {
+    const key = getStaffEntryKey(row[1], row[6], timeZone);
+    if (!key.startsWith("_")) {
+      entries.set(key, {
+        revision: getStaffEntryRevision(row[0]),
+        startTime: formatStaffTimeValue(row[2], timeZone),
+        endTime: formatStaffTimeValue(row[3], timeZone),
+        totalHours: Number(row[4]) || 0,
+        notes: String(row[5] || "")
+      });
+    }
+  });
+  return entries;
+}
+
+function staffEntryMatches(existing, entry) {
+  if (!existing || entry.action === "deleteEntry") return false;
+  return existing.startTime === formatStaffTimeValue(entry.startTime, Session.getScriptTimeZone() || "GMT") &&
+    existing.endTime === formatStaffTimeValue(entry.endTime, Session.getScriptTimeZone() || "GMT") &&
+    Math.abs(existing.totalHours - (Number(entry.totalHours) || 0)) < 0.000001 &&
+    existing.notes === String(entry.notes || "");
+}
+
+function findStaffEntryConflicts(ss, staffName, entries) {
+  const existingEntries = getStaffEntriesByKey(ss, staffName);
+  return entries.reduce((conflicts, entry) => {
+    const key = `${entry.dateStr}_${entry.entryId}`;
+    const existing = existingEntries.get(key);
+    if (entry.action === "deleteEntry" && !existing) return conflicts;
+    if (entry.expectedEntry !== undefined) {
+      const baselineMatches = entry.expectedEntry === null
+        ? !existing
+        : staffEntryMatches(existing, entry.expectedEntry);
+      if (!baselineMatches && !staffEntryMatches(existing, entry)) {
+        conflicts.push({
+          dateStr: entry.dateStr,
+          entryId: entry.entryId,
+          revision: existing ? existing.revision : null,
+          entry: existing
+            ? {
+              startTime: existing.startTime,
+              endTime: existing.endTime,
+              totalHours: existing.totalHours,
+              notes: existing.notes
+            }
+            : null
+        });
+      }
+      return conflicts;
+    }
+    if (entry.expectedRevision === undefined) return conflicts;
+    const currentRevision = existing ? existing.revision : null;
+    const revisionMatches = currentRevision === entry.expectedRevision ||
+      (Number.isFinite(currentRevision) &&
+        Number.isFinite(entry.expectedRevision) &&
+        Math.abs(currentRevision - entry.expectedRevision) <= 2);
+    if (!revisionMatches && !staffEntryMatches(existing, entry)) {
+      conflicts.push({
+        dateStr: entry.dateStr,
+        entryId: entry.entryId,
+        revision: currentRevision,
+        entry: existing
+          ? {
+            startTime: existing.startTime,
+            endTime: existing.endTime,
+            totalHours: existing.totalHours,
+            notes: existing.notes
+          }
+          : null
+      });
+    }
+    return conflicts;
+  }, []);
+}
+
+function verifyStaffEntries(ss, staffName, entries) {
+  const existingEntries = getStaffEntriesByKey(ss, staffName);
+  const revisions = [];
+  for (const entry of entries) {
+    const key = `${entry.dateStr}_${entry.entryId}`;
+    const existing = existingEntries.get(key);
+    if (entry.action === "deleteEntry") {
+      if (existing) return null;
+      revisions.push({ dateStr: entry.dateStr, entryId: entry.entryId, revision: null, entry: null });
+      continue;
+    }
+    if (!staffEntryMatches(existing, entry)) return null;
+    revisions.push({
+      dateStr: entry.dateStr,
+      entryId: entry.entryId,
+      revision: existing.revision,
+      entry: {
+        startTime: existing.startTime,
+        endTime: existing.endTime,
+        totalHours: existing.totalHours,
+        notes: existing.notes
+      }
+    });
+  }
+  return revisions;
 }
 
 function syncStaffEntries(ss, staffName, entries) {

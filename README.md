@@ -8,8 +8,14 @@ Each day always has a permanent punch **1** row. Use **+** on that row to add
 another punch; additional punches receive the next numeric ID for that date,
 and **×** removes only additional punches. IDs are saved with the rows so a
 different browser can load and update the same punches without duplicating
-them. Unsynced changes are retained across reloads and retried before the app
-reloads sheet data. Pending entries are synced in batches. The All Payroll
+them. Pending changes are stored on the current device and retried after a
+connection returns, when the app regains focus, and periodically while it is
+open. The app does not report a save as synced until Apps Script confirms the
+write and verifies the saved values in the sheet. If the sheet changed on
+another device, the local draft is preserved and the user must explicitly
+confirm before overwriting the newer sheet values. Pending data is device-local;
+do not clear browser storage or assume another device has the draft until the
+app reports that it is synced. The All Payroll
 report refreshes when its period is changed or the staff roster is saved, not on
 every app load or punch save. Each punch row has its own **In**, **Out**, and
 **Clear** controls.
@@ -39,9 +45,26 @@ Time inputs remain native picker fields. When entering times by keyboard, try
 `9` for 09:00, `4p` for 16:00, `930a` for 09:30, `9:30p` for 21:30, or `16:30`.
 The value is normalized when you leave the field.
 
-When updating the app, deploy the latest `appscript.gs` as a new version of the
-Apps Script web app as well as serving the updated `index.html`. The script adds
-an `Entry ID` column to employee tabs automatically when they are next read or
+When releasing an update:
+
+1. Deploy the latest `appscript.gs` as a new version of the existing Apps Script
+   web app deployment, keeping its URL unchanged where possible. The app checks
+   the Apps Script API version and will not mark writes as synced if the
+   deployed script cannot verify them. Older app versions are refused reads and
+   writes by the updated script until users refresh to the new app. For future
+   API changes, increment `SYNC_API_VERSION` and the matching
+   `EXPECTED_SCRIPT_API_VERSION`.
+2. Publish the updated `index.html` and bump its `APP_VERSION` constant. Open
+   app sessions check for a newer version on focus and every five minutes and
+   offer an update button. They will not reload while writes are pending.
+3. Configure the web host to revalidate HTML (or avoid long-lived HTML
+   caching). The version check uses a cache-busting request, but hosting/CDN
+   cache rules still apply. Users already running a build from before the
+   version checker was introduced must refresh or reopen the app once to get
+   update notifications and resume syncing.
+
+Deploy the Apps Script first and then publish the app. The script adds an
+`Entry ID` column to employee tabs automatically when they are next read or
 written, and populates the Payroll Summary average formulas when the roster is
 saved.
 
