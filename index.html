@@ -175,6 +175,8 @@
       margin: 0 auto;
       padding: 12px 16px;
     }
+    .sync-loading .sticky-period-box,
+    .sync-loading #daysList { visibility: hidden; pointer-events: none; }
     .sticky-period-box {
       padding: 10px 16px 12px;
     }
@@ -917,8 +919,10 @@
     // -------------------------------------------------------------
     // CONFIGURATION & STATE
     // -------------------------------------------------------------
-    const APP_VERSION = "2026.12.08.4";
+    const APP_VERSION = "2026.12.08.7";
     const EXPECTED_SCRIPT_API_VERSION = 2;
+    const SHEET_REFRESH_STALE_MS = 60 * 1000;
+    const SHEET_REFRESH_RETRY_MS = 15 * 1000;
     const PRIMARY_URL = "https://script.google.com/macros/s/AKfycbzC4MUbgItHnLffi9Zh_Z1G8hbNGdYOpArgUylPkY5ALFs-NFweKwDUC3bk1lCGyKXH/exec";
     const SESSION_EXPIRY_STORAGE_KEY = "chromag_token_expires_at";
     const FALLBACK_SESSION_TTL_SECONDS = 4 * 60 * 60;
@@ -977,11 +981,14 @@
     let syncTimer = null;
     const pendingSyncPayloads = new Map();
     let syncInProgress = false;
-    let syncConflict = false;
+    let sheetReady = false;
+    let ignoredPendingChangeCount = 0;
     let pendingQueueDurable = true;
     let syncRetryDelay = 2000;
     let syncRetryTimer = null;
     let dataLoadInProgress = false;
+    let lastSheetLoadAt = 0;
+    let lastSheetLoadAttemptAt = 0;
     const serverRevisions = new Map();
     const serverSnapshots = new Map();
 
@@ -1000,11 +1007,7 @@
           if (!payload || payload.staffName !== currentUser || !payload.dateStr) return;
           const entryId = String(payload.entryId || "");
           if (!/^[1-9]\d*$/.test(entryId)) return;
-          if (!Object.prototype.hasOwnProperty.call(payload, "expectedEntry")) {
-            payload.requiresConflictReview = true;
-          }
           pendingSyncPayloads.set(`${payload.dateStr}_${entryId}`, payload);
-          if (payload.requiresConflictReview) syncConflict = true;
         });
       } catch (error) {
         pendingQueueDurable = false;
@@ -1068,13 +1071,7 @@
         updateActiveUser(currentUser);
         if (scheduleSessionExpiry()) {
           restorePendingSyncPayloads();
-          if (pendingSyncPayloads.size > 0) {
-            flushPendingSync().then(synced => {
-              if (sessionToken && synced && !syncConflict) loadUserDataFromSheet();
-            });
-          } else {
-            loadUserDataFromSheet();
-          }
+          loadUserDataFromSheet();
         }
       }
 
@@ -1115,13 +1112,24 @@
     }
 
     function checkSessionExpiry() {
-      if (!sessionToken) return;
-      const expiresAt = Number(localStorage.getItem(SESSION_EXPIRY_STORAGE_KEY));
-      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-        handleSessionExpired();
-      }
-      if (document.visibilityState === "visible") retryPendingSync();
+      if (document.visibilityState !== "visible") return;
       checkForAppUpdate();
+      if (sessionToken) {
+        const expiresAt = Number(localStorage.getItem(SESSION_EXPIRY_STORAGE_KEY));
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+          handleSessionExpired();
+          return;
+        }
+      }
+      if (!currentUser || !sessionToken || dataLoadInProgress) return;
+
+      const now = Date.now();
+      if (
+        now - lastSheetLoadAt >= SHEET_REFRESH_STALE_MS &&
+        now - lastSheetLoadAttemptAt >= SHEET_REFRESH_RETRY_MS
+      ) {
+        loadUserDataFromSheet();
+      }
     }
 
     function saveAuthenticatedSession(token, expiresInSeconds) {
@@ -1273,13 +1281,7 @@
         selectedUserForPin = null;
 
         renderPeriod();
-        if (pendingSyncPayloads.size > 0) {
-          flushPendingSync().then(synced => {
-            if (sessionToken && synced && !syncConflict) loadUserDataFromSheet();
-          });
-        } else {
-          loadUserDataFromSheet();
-        }
+        loadUserDataFromSheet();
       } catch (err) {
         errorMessage.textContent = "Could not verify PIN with Google Sheets. Check your connection and try again.";
         document.getElementById("userPinInput").value = "";
@@ -1504,6 +1506,46 @@
     // -------------------------------------------------------------
     // CROSS-DEVICE DATA SYNC (Sheet -> App)
     // -------------------------------------------------------------
+    function reconcilePendingSyncPayloads(entriesByDate) {
+      let ignoredPendingChanges = 0;
+      const queuedChanges = Array.from(pendingSyncPayloads.values());
+      pendingSyncPayloads.clear();
+
+      queuedChanges.forEach(payload => {
+        const dayEntries = entriesByDate.get(payload.dateStr) || [];
+        const entryId = String(payload.entryId);
+        const sheetEntry = dayEntries.find(entry =>
+          String(entry.entryId || "1") === entryId
+        );
+        const alreadyApplied = payload.action === "deleteEntry"
+          ? !sheetEntry
+          : Boolean(sheetEntry && punchValuesMatch(sheetEntry, payload));
+
+        if (payload.isNewEntry !== true || payload.action === "deleteEntry") {
+          if (!alreadyApplied) ignoredPendingChanges += 1;
+          return;
+        }
+        if (alreadyApplied) return;
+
+        let nextEntryId = entryId;
+        if (sheetEntry) {
+          const usedIds = new Set(dayEntries.map(entry => String(entry.entryId || "1")));
+          let nextId = 1;
+          while (usedIds.has(String(nextId))) nextId += 1;
+          nextEntryId = String(nextId);
+          payload.entryId = nextEntryId;
+          payload.expectedRevision = null;
+          payload.expectedEntry = null;
+        }
+
+        pendingSyncPayloads.set(`${payload.dateStr}_${nextEntryId}`, payload);
+        dayEntries.push({ ...payload, entryId: nextEntryId });
+        entriesByDate.set(payload.dateStr, dayEntries);
+      });
+
+      return ignoredPendingChanges;
+    }
+
     async function loadUserDataFromSheet() {
       if (!currentUser || !SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR")) return;
       if (dataLoadInProgress) return;
@@ -1513,8 +1555,11 @@
       }
 
       dataLoadInProgress = true;
+      lastSheetLoadAttemptAt = Date.now();
+      sheetReady = false;
+      ignoredPendingChangeCount = 0;
+      document.body.classList.add("sync-loading");
       setSyncStatus("Loading your saved hours...", "saving");
-      let retryAfterLoad = false;
 
       try {
         const res = await fetch(
@@ -1534,7 +1579,7 @@
           throw new Error("Apps Script update required before this app version can sync");
         }
 
-        if (data.status === "success" && Array.isArray(data.entries)) {
+        if ((data.status === "success" || data.status === "not_found") && Array.isArray(data.entries)) {
           serverRevisions.clear();
           serverSnapshots.clear();
           data.entries.forEach(entry => {
@@ -1558,103 +1603,16 @@
             entriesByDate.set(entry.dateStr, dayEntries);
           });
 
-          let recoveredLocalEntries = false;
-          let conflictSnapshotsUpdated = false;
-          pendingSyncPayloads.forEach((payload) => {
-            if (!payload.requiresConflictReview) return;
-            const sheetEntries = entriesByDate.get(payload.dateStr) || [];
-            const sheetEntry = sheetEntries.find(
-              entry => String(entry.entryId || "1") === String(payload.entryId)
-            );
-            payload.latestConflictSnapshot = {
-              revision: sheetEntry ? serverRevisions.get(`${payload.dateStr}_${payload.entryId}`) ?? null : null,
-              entry: sheetEntry
-                ? serverSnapshots.get(`${payload.dateStr}_${payload.entryId}`) || null
-                : null
-            };
-            conflictSnapshotsUpdated = true;
-          });
+          const ignoredPendingChanges = reconcilePendingSyncPayloads(entriesByDate);
 
-          Object.keys(localStorage).filter(key => key.startsWith(userPrefix)).forEach(key => {
-            const dateStr = key.slice(userPrefix.length);
-            let localEntries;
-            try {
-              const saved = JSON.parse(localStorage.getItem(key));
-              localEntries = normalizePunchEntries(Array.isArray(saved) ? saved : [saved], dateStr);
-            } catch (error) {
-              console.error(`Could not read locally cached entries for ${dateStr}.`, error);
-              return;
-            }
-
-            const sheetEntries = entriesByDate.get(dateStr) || [];
-            localEntries.filter(hasRecordedPunch).forEach(localEntry => {
-              const syncKey = `${dateStr}_${localEntry.entryId}`;
-              const sheetEntry = sheetEntries.find(
-                entry => String(entry.entryId || "1") === String(localEntry.entryId)
-              );
-              const queuedPayload = pendingSyncPayloads.get(syncKey);
-              if (queuedPayload) {
-                if (queuedPayload.requiresConflictReview) {
-                  queuedPayload.latestConflictSnapshot = {
-                    revision: sheetEntry ? serverRevisions.get(syncKey) ?? null : null,
-                    entry: sheetEntry ? serverSnapshots.get(syncKey) || null : null
-                  };
-                  recoveredLocalEntries = true;
-                }
-                return;
-              }
-              if (sheetEntry && punchValuesMatch(localEntry, sheetEntry)) return;
-
-              const payload = {
-                staffName: currentUser,
-                ...localEntry,
-                expectedRevision: sheetEntry && serverRevisions.has(syncKey)
-                  ? serverRevisions.get(syncKey)
-                  : null,
-                expectedEntry: sheetEntry ? serverSnapshots.get(syncKey) : null,
-                requiresConflictReview: Boolean(sheetEntry),
-                latestConflictSnapshot: sheetEntry
-                  ? {
-                    revision: serverRevisions.get(syncKey) ?? null,
-                    entry: serverSnapshots.get(syncKey) || null
-                  }
-                  : null
-              };
-              pendingSyncPayloads.set(syncKey, payload);
-              const backupKey = `timesheet_recovery_${currentUser}_${dateStr}_${localEntry.entryId}_${Date.now()}`;
-              try {
-                localStorage.setItem(backupKey, JSON.stringify(localEntry));
-              } catch (error) {
-                console.error("Could not preserve a recovery copy of local timesheet data.", error);
-              }
-
-              const updatedEntries = sheetEntries.filter(
-                entry => String(entry.entryId || "1") !== String(localEntry.entryId)
-              );
-              updatedEntries.push(localEntry);
-              entriesByDate.set(dateStr, updatedEntries);
-              recoveredLocalEntries = true;
-              if (sheetEntry) syncConflict = true;
-            });
-          });
-
-          if ((recoveredLocalEntries || conflictSnapshotsUpdated) && !persistPendingSyncPayloads()) {
-            setSyncStatus("Local hours were recovered, but this device could not store the retry queue", "error");
+          if (!persistPendingSyncPayloads()) {
+            setSyncStatus("Could not store the new-punch sync queue; Sheet data is shown", "error");
             renderPeriod();
             return;
           }
 
           Object.keys(localStorage).filter(key => key.startsWith(userPrefix)).forEach(key => {
             localStorage.removeItem(key);
-          });
-
-          pendingSyncPayloads.forEach(payload => {
-            const dayEntries = entriesByDate.get(payload.dateStr) || [];
-            const remainingEntries = dayEntries.filter(
-              entry => String(entry.entryId || "1") !== String(payload.entryId)
-            );
-            if (payload.action !== "deleteEntry") remainingEntries.push(payload);
-            entriesByDate.set(payload.dateStr, remainingEntries);
           });
 
           let localCacheSaved = true;
@@ -1665,23 +1623,31 @@
           });
 
           renderPeriod();
+          sheetReady = true;
+          lastSheetLoadAt = Date.now();
+          ignoredPendingChangeCount = ignoredPendingChanges;
+          document.body.classList.remove("sync-loading");
+          document.getElementById("retrySyncBtn").hidden = pendingSyncPayloads.size === 0;
           if (pendingSyncPayloads.size > 0) {
             const retryButton = document.getElementById("retrySyncBtn");
             retryButton.hidden = false;
-            retryButton.textContent = syncConflict ? "Resolve conflict" : "Retry sync";
-            if (syncConflict) {
-              setSyncStatus("Local and Sheet hours differ — local copy preserved; review before overwriting", "error");
-            } else {
-              setSyncStatus(
-                recoveredLocalEntries
-                  ? "Recovered local hours — saving them to the Sheet..."
-                  : "Hours saved on this device only — sync pending",
-                "saving"
-              );
-              retryAfterLoad = true;
-            }
+            retryButton.textContent = "Retry sync";
+            setSyncStatus(
+              ignoredPendingChanges > 0
+                ? `Adding new punches; ignored ${ignoredPendingChanges} unsynced local change${ignoredPendingChanges === 1 ? "" : "s"}`
+                : "Adding new punches to the Sheet...",
+              "saving"
+            );
+            setTimeout(flushPendingSync, 0);
           } else if (!localCacheSaved) {
             setSyncStatus("Sheet data loaded, but this device could not save its local copy", "error");
+          } else if (ignoredPendingChanges > 0) {
+            setSyncStatus(
+              `Sheet loaded; ignored ${ignoredPendingChanges} unsynced local change${ignoredPendingChanges === 1 ? "" : "s"}`,
+              "normal"
+            );
+          } else if (data.entries.length === 0) {
+            setSyncStatus("Sheet loaded — no hours recorded yet", "normal");
           } else {
             setSyncStatus("Synced with sheet ✓", "normal");
           }
@@ -1693,13 +1659,17 @@
         setSyncStatus(
           error.message.includes("Apps Script update required")
             ? "Matching Apps Script update required — hours are not synced"
-            : "Could not load from sheet — local data may be stale",
+            : "Could not load from sheet — editing is paused until it can be reached",
           "error"
         );
       } finally {
         dataLoadInProgress = false;
-        if (pendingSyncPayloads.size > 0 && !syncConflict) retryAfterLoad = true;
-        if (retryAfterLoad) setTimeout(retryPendingSync, 0);
+        if (!sheetReady) {
+          document.body.classList.add("sync-loading");
+          const retryButton = document.getElementById("retrySyncBtn");
+          retryButton.hidden = false;
+          retryButton.textContent = "Retry Sheet load";
+        }
       }
     }
 
@@ -2056,12 +2026,6 @@
       return entries.sort((a, b) => Number(a.entryId) - Number(b.entryId));
     }
 
-    function hasRecordedPunch(entry) {
-      return String(entry.entryId) !== "1" ||
-        Boolean(entry.startTime || entry.endTime || entry.notes) ||
-        (Number(entry.totalHours) || 0) !== 0;
-    }
-
     function punchValuesMatch(left, right) {
       return String(left.startTime || "") === String(right.startTime || "") &&
         String(left.endTime || "") === String(right.endTime || "") &&
@@ -2103,6 +2067,10 @@
     }
 
     function onDayChange(iso, entryId, clockOutAt) {
+      if (!sheetReady || dataLoadInProgress) {
+        renderPeriod();
+        return;
+      }
       const startEl = document.getElementById(`start_${iso}_${entryId}`);
       const endEl = document.getElementById(`end_${iso}_${entryId}`);
       const notesEl = document.getElementById(`notes_${iso}_${entryId}`);
@@ -2225,6 +2193,7 @@
     }
 
     function addPunch(iso) {
+      if (!sheetReady || dataLoadInProgress) return;
       const entries = ensurePrimaryEntry(iso);
       const entry = {
         entryId: nextPunchId(entries),
@@ -2254,6 +2223,7 @@
     }
 
     function removePunch(iso, entryId) {
+      if (!sheetReady || dataLoadInProgress) return;
       if (entryId === "1") return;
       const entries = ensurePrimaryEntry(iso);
       if (!entries.some(entry => entry.entryId === entryId)) return;
@@ -2291,7 +2261,20 @@
       if (!currentUser) return;
       const payload = { staffName: currentUser, ...entry };
       const syncKey = `${payload.dateStr}_${payload.entryId || "main"}`;
-      if (syncConflict) payload.requiresConflictReview = true;
+      if (!sheetReady) {
+        setSyncStatus("Waiting for Sheet data before accepting changes", "error");
+        loadUserDataFromSheet();
+        return;
+      }
+      const previousPayload = pendingSyncPayloads.get(syncKey);
+      if (entry.action === "deleteEntry" && previousPayload?.isNewEntry) {
+        pendingSyncPayloads.delete(syncKey);
+        persistPendingSyncPayloads();
+        setSyncStatus("New punch removed before it was added to the Sheet", "normal");
+        return;
+      }
+      payload.isNewEntry = previousPayload?.isNewEntry === true ||
+        (!serverSnapshots.has(syncKey) && entry.action !== "deleteEntry");
       if (serverRevisions.has(syncKey)) {
         payload.expectedRevision = serverRevisions.get(syncKey);
       } else {
@@ -2300,12 +2283,6 @@
       payload.expectedEntry = serverSnapshots.get(syncKey) || null;
       pendingSyncPayloads.set(syncKey, payload);
       const persisted = persistPendingSyncPayloads();
-      if (syncConflict) {
-        setSyncStatus("Sheet changed elsewhere — local hours preserved; resolve the conflict to sync", "error");
-        document.getElementById("retrySyncBtn").hidden = false;
-        document.getElementById("retrySyncBtn").textContent = "Resolve conflict";
-        return;
-      }
       if (!SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR")) {
         setSyncStatus(
           persisted
@@ -2329,17 +2306,10 @@
     async function flushPendingSync() {
       if (syncInProgress) return false;
       if (pendingSyncPayloads.size === 0) return true;
+      if (!sheetReady) return false;
       if (dataLoadInProgress) {
         clearTimeout(syncTimer);
         syncTimer = setTimeout(flushPendingSync, 250);
-        return false;
-      }
-      if (syncConflict) {
-        setSyncStatus("Sheet changed elsewhere — review before overwriting", "error");
-        const retryButton = document.getElementById("retrySyncBtn");
-        retryButton.hidden = false;
-        retryButton.textContent = "Resolve conflict";
-        setTimeout(loadUserDataFromSheet, 0);
         return false;
       }
       if (!SCRIPT_URL || SCRIPT_URL.includes("PASTE_YOUR")) {
@@ -2394,30 +2364,9 @@
             break;
           }
           if (resp.status === "conflict") {
-            syncConflict = true;
-            (resp.conflicts || []).forEach(conflict => {
-              const syncKey = `${conflict.dateStr}_${conflict.entryId}`;
-              const payload = pendingSyncPayloads.get(syncKey);
-              if (!payload) return;
-              const snapshot = {
-                revision: conflict.revision === undefined ? null : conflict.revision,
-                entry: conflict.entry || null
-              };
-              payload.requiresConflictReview = true;
-              payload.latestConflictSnapshot = snapshot;
-              if (snapshot.revision === null) serverRevisions.delete(syncKey);
-              else serverRevisions.set(syncKey, Number(snapshot.revision));
-              if (snapshot.entry) serverSnapshots.set(syncKey, snapshot.entry);
-              else serverSnapshots.delete(syncKey);
-            });
-            const conflictStatePersisted = persistPendingSyncPayloads();
             failed = true;
-            setSyncStatus(
-              conflictStatePersisted
-                ? "Sheet changed elsewhere — your local hours are preserved but not synced"
-                : "Conflict detected — recovery state could not be stored on this device",
-              "error"
-            );
+            retryableFailure = false;
+            setSyncStatus("Sheet changed while saving — loading the latest Sheet data", "saving");
             setTimeout(loadUserDataFromSheet, 0);
             break;
           }
@@ -2475,7 +2424,6 @@
           }
         }
         if (!failed) {
-          syncConflict = false;
           syncRetryDelay = 2000;
           clearTimeout(syncRetryTimer);
           syncRetryTimer = null;
@@ -2486,7 +2434,11 @@
             : "";
           completed = pendingSyncPayloads.size === 0;
           if (completed) {
-            setSyncStatus(`Saved to ${currentUser}'s sheet ✓${timingLabel}`, "normal");
+            const ignoredLabel = ignoredPendingChangeCount > 0
+              ? `; ${ignoredPendingChangeCount} unsynced local change${ignoredPendingChangeCount === 1 ? "" : "s"} were ignored`
+              : "";
+            setSyncStatus(`Saved to ${currentUser}'s sheet ✓${timingLabel}${ignoredLabel}`, "normal");
+            ignoredPendingChangeCount = 0;
           }
         }
       } catch (error) {
@@ -2504,8 +2456,8 @@
         syncInProgress = false;
         const retryButton = document.getElementById("retrySyncBtn");
         retryButton.hidden = pendingSyncPayloads.size === 0 || !sessionToken;
-        retryButton.textContent = syncConflict ? "Resolve conflict" : "Retry sync";
-        if (failed && retryableFailure && pendingSyncPayloads.size > 0 && !syncConflict && sessionToken) {
+        retryButton.textContent = "Retry sync";
+        if (failed && retryableFailure && pendingSyncPayloads.size > 0 && sessionToken) {
           clearTimeout(syncRetryTimer);
           syncRetryTimer = setTimeout(() => {
             syncRetryDelay = Math.min(syncRetryDelay * 2, 60 * 1000);
@@ -2520,48 +2472,13 @@
 
     async function retryPendingSync() {
       if (!currentUser || !sessionToken || pendingSyncPayloads.size === 0 || syncInProgress) return;
-      if (syncConflict) return;
-      const synced = await flushPendingSync();
-      if (synced) await loadUserDataFromSheet();
-    }
-
-    async function resolveSyncConflict() {
-      if (!syncConflict || pendingSyncPayloads.size === 0) return;
-      if (Array.from(pendingSyncPayloads.values()).some(payload =>
-        payload.requiresConflictReview && !payload.latestConflictSnapshot
-      )) {
-        await loadUserDataFromSheet();
-      }
-      const conflictingPayloads = Array.from(pendingSyncPayloads.values())
-        .filter(payload => payload.requiresConflictReview && payload.latestConflictSnapshot);
-      if (conflictingPayloads.length === 0) {
-        setSyncStatus("Could not load the latest Sheet values; conflict remains unresolved", "error");
-        return;
-      }
-      const count = conflictingPayloads.length;
-      const confirmed = confirm(
-        `${count} local change${count === 1 ? "" : "s"} conflict with newer Sheet data. ` +
-        `Confirming will replace those Sheet entries with this device's saved changes. Continue?`
-      );
-      if (!confirmed) return;
-      conflictingPayloads.forEach(payload => {
-        payload.expectedRevision = payload.latestConflictSnapshot.revision;
-        payload.expectedEntry = payload.latestConflictSnapshot.entry;
-        payload.requiresConflictReview = false;
-        delete payload.latestConflictSnapshot;
-      });
-      if (!persistPendingSyncPayloads()) {
-        setSyncStatus("Could not store the conflict decision; local hours remain unsynced", "error");
-        return;
-      }
-      syncConflict = false;
       const synced = await flushPendingSync();
       if (synced) await loadUserDataFromSheet();
     }
 
     function retryPendingSyncFromButton() {
-      if (syncConflict) {
-        resolveSyncConflict();
+      if (!sheetReady || pendingSyncPayloads.size === 0) {
+        loadUserDataFromSheet();
       } else {
         retryPendingSync();
       }

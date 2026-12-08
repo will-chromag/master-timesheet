@@ -8,14 +8,18 @@ Each day always has a permanent punch **1** row. Use **+** on that row to add
 another punch; additional punches receive the next numeric ID for that date,
 and **×** removes only additional punches. IDs are saved with the rows so a
 different browser can load and update the same punches without duplicating
-them. Pending changes are stored on the current device and retried after a
-connection returns, when the app regains focus, and periodically while it is
-open. The app does not report a save as synced until Apps Script confirms the
-write and verifies the saved values in the sheet. If the sheet changed on
-another device, the local draft is preserved and the user must explicitly
-confirm before overwriting the newer sheet values. Pending data is device-local;
-do not clear browser storage or assume another device has the draft until the
-app reports that it is synced. The All Payroll
+them. The Sheet is authoritative whenever the app loads: local day caches are
+replaced with Sheet data, pending edits/deletes to existing entries are
+discarded, and only explicitly marked new punches are appended. Ambiguous
+pending data from older app versions is ignored rather than merged. While the
+app is open, pending changes are stored on the current device and retried after
+a connection returns, when the app regains focus, and periodically. The app
+does not report a save as synced until Apps Script confirms the write and
+verifies the saved values in the sheet. If the Sheet cannot be loaded, editing
+is paused. When the browser tab returns to the foreground, the app checks
+session validity and reloads Sheet data if its last successful pull was over
+one minute ago; simultaneous focus/visibility events are throttled. Do not
+clear browser storage while a new punch is pending. The All Payroll
 report refreshes when its period is changed or the staff roster is saved, not on
 every app load or punch save. Each punch row has its own **In**, **Out**, and
 **Clear** controls.
