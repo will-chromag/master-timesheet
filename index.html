@@ -907,7 +907,7 @@
     // -------------------------------------------------------------
     // CONFIGURATION & STATE
     // -------------------------------------------------------------
-    const APP_VERSION = "2026.12.08.1";
+    const APP_VERSION = "2026.12.08.2";
     const EXPECTED_SCRIPT_API_VERSION = 2;
     const PRIMARY_URL = "https://script.google.com/macros/s/AKfycbzC4MUbgItHnLffi9Zh_Z1G8hbNGdYOpArgUylPkY5ALFs-NFweKwDUC3bk1lCGyKXH/exec";
     const SESSION_EXPIRY_STORAGE_KEY = "chromag_token_expires_at";
@@ -1627,6 +1627,12 @@
             });
           });
 
+          if ((recoveredLocalEntries || conflictSnapshotsUpdated) && !persistPendingSyncPayloads()) {
+            setSyncStatus("Local hours were recovered, but this device could not store the retry queue", "error");
+            renderPeriod();
+            return;
+          }
+
           Object.keys(localStorage).filter(key => key.startsWith(userPrefix)).forEach(key => {
             localStorage.removeItem(key);
           });
@@ -2035,12 +2041,6 @@
           nextId += 1;
         }
       });
-
-      if ((recoveredLocalEntries || conflictSnapshotsUpdated) && !persistPendingSyncPayloads()) {
-        setSyncStatus("Local hours were recovered, but this device could not store the retry queue", "error");
-        renderPeriod();
-        return;
-      }
 
       return entries.sort((a, b) => Number(a.entryId) - Number(b.entryId));
     }
