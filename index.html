@@ -917,7 +917,7 @@
     // -------------------------------------------------------------
     // CONFIGURATION & STATE
     // -------------------------------------------------------------
-    const APP_VERSION = "2026.12.08.3";
+    const APP_VERSION = "2026.12.08.4";
     const EXPECTED_SCRIPT_API_VERSION = 2;
     const PRIMARY_URL = "https://script.google.com/macros/s/AKfycbzC4MUbgItHnLffi9Zh_Z1G8hbNGdYOpArgUylPkY5ALFs-NFweKwDUC3bk1lCGyKXH/exec";
     const SESSION_EXPIRY_STORAGE_KEY = "chromag_token_expires_at";
@@ -1212,7 +1212,7 @@
       document.getElementById("userPinInput").value = "";
       document.getElementById("pinErrorMsg").textContent = customMessage;
       document.getElementById("cancelPinBtn").hidden = requireReauthentication;
-      document.getElementById("closePinModalBtn").hidden = requireReauthentication;
+      document.getElementById("closePinModalBtn").hidden = false;
       document.getElementById("pinModal").classList.remove("hidden");
       setTimeout(() => document.getElementById("userPinInput").focus(), 150);
     }
