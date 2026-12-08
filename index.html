@@ -845,7 +845,17 @@
   <div class="modal-backdrop hidden" id="pinModal">
     <div class="modal-content" style="max-width: 360px; text-align: center;">
       <div class="modal-header">
-        <h2 id="pinModalTitle">Enter PIN</h2>
+        <div class="modal-header-top">
+          <h2 id="pinModalTitle">Enter PIN</h2>
+          <button
+            type="button"
+            class="btn-close-modal"
+            id="closePinModalBtn"
+            aria-label="Back to user selection"
+            title="Back to user selection"
+            onclick="closePinModal()"
+          >&times;</button>
+        </div>
         <p>Enter your 4-digit PIN to access your timesheet.</p>
         <input type="password" maxlength="4" pattern="[0-9]*" inputmode="numeric" class="pin-input" id="userPinInput">
         <div id="pinErrorMsg" style="color: var(--danger); font-size: 0.8rem; height: 18px;"></div>
@@ -907,7 +917,7 @@
     // -------------------------------------------------------------
     // CONFIGURATION & STATE
     // -------------------------------------------------------------
-    const APP_VERSION = "2026.12.08.2";
+    const APP_VERSION = "2026.12.08.3";
     const EXPECTED_SCRIPT_API_VERSION = 2;
     const PRIMARY_URL = "https://script.google.com/macros/s/AKfycbzC4MUbgItHnLffi9Zh_Z1G8hbNGdYOpArgUylPkY5ALFs-NFweKwDUC3bk1lCGyKXH/exec";
     const SESSION_EXPIRY_STORAGE_KEY = "chromag_token_expires_at";
@@ -1202,6 +1212,7 @@
       document.getElementById("userPinInput").value = "";
       document.getElementById("pinErrorMsg").textContent = customMessage;
       document.getElementById("cancelPinBtn").hidden = requireReauthentication;
+      document.getElementById("closePinModalBtn").hidden = requireReauthentication;
       document.getElementById("pinModal").classList.remove("hidden");
       setTimeout(() => document.getElementById("userPinInput").focus(), 150);
     }
@@ -1209,7 +1220,7 @@
     function closePinModal() {
       document.getElementById("pinModal").classList.add("hidden");
       selectedUserForPin = null;
-      if (!currentUser) openPicker();
+      openPicker();
     }
 
     async function submitUserPin() {
